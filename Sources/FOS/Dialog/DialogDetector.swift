@@ -324,6 +324,33 @@ public struct DialogDetector: Sendable {
         goToWindowIdentifier
     ]
 
+    /// Known non-browser Finder windows (Progress, Settings, About, Connect to Server, Get Info,
+    /// View Options, Clipboard, Bulk Rename) that must never trigger Finder quick-jump attachment.
+    public static let excludedFinderWindowIdentifiers: Set<String> = [
+        "Progress",
+        "FinderSettings",
+        "PreferencesWindow",
+        "AboutWindow",
+        "ConnectToWindow",
+        "InfoWindow",
+        "ViewOptionsWindow",
+        "ClipWindow",
+        "BulkRenameWindow"
+    ]
+
+    /// AXIdentifiers unique to Finder browser window content views used as shallow fallback
+    /// when a live `TBrowserWindow` omits an explicit `FinderWindow*` window identifier.
+    private static let finderBrowserViewIdentifiers: Set<String> = [
+        "Browser Content View",
+        "ListView",
+        "ColumnView",
+        "IconView",
+        "Gallery",
+        "sidebar",
+        "Sidebar",
+        "statusBar"
+    ]
+
     /// Minimum dimensions (in points) for a valid Open/Save dialog window.
     public static let minimumDialogSize = CGSize(width: 180, height: 120)
 
@@ -385,7 +412,10 @@ public struct DialogDetector: Sendable {
             )
         }
 
-        func inspectTopmostSubstantiveWindow(excluding alreadyChecked: [Node]) -> DetectedDialog<Node>? {
+        func inspectTopmostSubstantiveWindow(
+            excluding alreadyChecked: [Node],
+            allowFinderBrowser: Bool
+        ) -> DetectedDialog<Node>? {
             for window in appNode.windows().prefix(maxCandidateWindows) {
                 guard isSubstantiveTopLevelWindow(window) else { continue }
                 if alreadyChecked.contains(where: { $0.isSameNode(as: window) }) {
@@ -397,7 +427,8 @@ public struct DialogDetector: Sendable {
                     window,
                     appBundleID: appBundleID,
                     probePowerbox: probePowerbox,
-                    scanChildrenForSheets: scanChildrenForSheets
+                    scanChildrenForSheets: scanChildrenForSheets,
+                    allowFinderBrowser: allowFinderBrowser
                 ) {
                     return buildDetected(match)
                 }
@@ -419,7 +450,7 @@ public struct DialogDetector: Sendable {
             if isPassThroughFocusedWindow(focused) {
                 var checked: [Node] = [focused]
 
-                // If GoToWindow is a child/sheet of the Open/Save panel, inspect its parent first.
+                // If GoToWindow is a child/sheet of the Open/Save panel or Finder window, inspect its parent first.
                 if focused.identifier == Self.goToWindowIdentifier,
                    let parent = focused.parent(),
                    !checked.contains(where: { $0.isSameNode(as: parent) }) {
@@ -447,11 +478,11 @@ public struct DialogDetector: Sendable {
                     }
                 }
 
-                return inspectTopmostSubstantiveWindow(excluding: checked)
+                return inspectTopmostSubstantiveWindow(excluding: checked, allowFinderBrowser: true)
             }
 
-            // Focused window is a real application window (Open/Save dialog, document window,
-            // browser window, or FOSPreferencesWindow). Never scan buried windows behind it.
+            // Focused window is a real application window (Open/Save dialog, Finder browser window,
+            // document window, browser window, or FOSPreferencesWindow). Never scan buried windows behind it.
             if let match = classifyWindow(
                 focused,
                 appBundleID: appBundleID,
@@ -465,6 +496,10 @@ public struct DialogDetector: Sendable {
 
         // 2. Fallback when `kAXFocusedWindow` is absent (e.g., transient focus loss while
         //    `FOSFloatingBarPanel` holds WindowServer key focus, or an app with only a panel open).
+        //    CRITICAL: When clicking the macOS Desktop, Finder stays frontmost with `kAXFocusedWindow == nil`
+        //    while a background Finder window may still be `kAXMainWindow` / in `kAXWindows`.
+        //    Allow Finder browser matching on nil-focused fallback ONLY when `allowBackgroundWindowFallback`
+        //    is true (i.e. FOS's floating bar currently holds key focus for an already-tracked Finder window).
         var checked: [Node] = []
         let main = appNode.mainWindow()
         if let main {
@@ -473,7 +508,8 @@ public struct DialogDetector: Sendable {
                 main,
                 appBundleID: appBundleID,
                 probePowerbox: probePowerbox,
-                scanChildrenForSheets: scanChildrenForSheets
+                scanChildrenForSheets: scanChildrenForSheets,
+                allowFinderBrowser: allowBackgroundWindowFallback
             ) {
                 return buildDetected(match)
             }
@@ -484,7 +520,10 @@ public struct DialogDetector: Sendable {
             }
         }
 
-        return inspectTopmostSubstantiveWindow(excluding: checked)
+        return inspectTopmostSubstantiveWindow(
+            excluding: checked,
+            allowFinderBrowser: allowBackgroundWindowFallback
+        )
     }
 
     /// Directly classifies an `AXWindow` or `AXSheet` element delivered by `AXWindowCreated` or
@@ -559,9 +598,12 @@ public struct DialogDetector: Sendable {
     }
 
     /// Returns `true` if `candidate` (or an attached sheet) looks like a newly created or animating
-    /// dialog whose geometry is not yet ready (`axFrame == nil` or `< minimumDialogSize`), indicating
-    /// `DialogMonitor` should run a short exponential retry burst rather than waiting for the idle poll.
-    public func isTransientDialogCandidate<Node: AXInspectableNode>(_ candidate: Node) -> Bool {
+    /// dialog/Finder browser window whose geometry is not yet ready (`axFrame == nil` or `< minimumDialogSize`),
+    /// indicating `DialogMonitor` should run a short exponential retry burst rather than waiting for the idle poll.
+    public func isTransientDialogCandidate<Node: AXInspectableNode>(
+        _ candidate: Node,
+        appBundleID: String? = nil
+    ) -> Bool {
         if candidate.isMinimized {
             return false
         }
@@ -571,12 +613,20 @@ public struct DialogDetector: Sendable {
         }
         let role = candidate.role
         let subrole = candidate.subrole
+        let isFinderApp = appBundleID?.caseInsensitiveCompare(Self.finderBundleIdentifier) == .orderedSame
+        let isEmergingFinderStandardWindow = isFinderApp
+            && role == "AXWindow"
+            && subrole == "AXStandardWindow"
+            && !candidate.isModal
+            && (id.map { !Self.excludedFinderWindowIdentifiers.contains($0) } ?? true)
+
         let isPanelOrDialogSurface = exactPanelKind(forIdentifier: id) != nil
             || role == "AXSheet"
             || subrole == "AXSheet"
             || subrole == "AXDialog"
             || subrole == "AXSystemDialog"
             || candidate.isModal
+            || isEmergingFinderStandardWindow
 
         if isPanelOrDialogSurface {
             guard let frame = candidate.axFrame else {
@@ -600,8 +650,9 @@ public struct DialogDetector: Sendable {
     }
 
     /// Returns `true` ONLY when `candidate` is a definitively settled non-dialog window safe to record
-    /// in `idleNegativeCache`. Never returns `true` for explicit panel IDs, sheets, dialogs, modal windows,
-    /// pass-through overlays, nil/small frames, windows with attached sheets, or AX errors.
+    /// in `idleNegativeCache`. Never returns `true` for explicit panel IDs, explicit Finder browser IDs,
+    /// sheets, dialogs, modal windows, pass-through overlays, nil/small frames, windows with attached sheets,
+    /// or AX errors.
     public func isSafeForIdleNegativeCache<Node: AXInspectableNode>(
         _ candidate: Node,
         axError: AXError = .success
@@ -610,6 +661,7 @@ public struct DialogDetector: Sendable {
         guard candidate.role == "AXWindow" else { return false }
         if let id = candidate.identifier {
             if exactPanelKind(forIdentifier: id) != nil { return false }
+            if Self.isExplicitFinderBrowserIdentifier(id) { return false }
             if Self.passThroughFocusedWindowIdentifiers.contains(id) { return false }
         }
         if let subrole = candidate.subrole {
@@ -669,12 +721,29 @@ public struct DialogDetector: Sendable {
 
     // MARK: - Window / Sheet Classification
 
-    /// Classifies a single `AXWindow` or `AXSheet` (and any sheets attached to it) as an Open/Save dialog.
+    /// Classifies a single `AXWindow` or `AXSheet` (and any sheets attached to it) as an Open/Save dialog
+    /// or (when enabled) a standard Finder browser window.
     public func classifyWindow<Node: AXInspectableNode>(
         _ window: Node,
         appBundleID: String?,
         probePowerbox: Bool = true,
         scanChildrenForSheets: Bool = true
+    ) -> DialogWindowMatch<Node>? {
+        classifyWindow(
+            window,
+            appBundleID: appBundleID,
+            probePowerbox: probePowerbox,
+            scanChildrenForSheets: scanChildrenForSheets,
+            allowFinderBrowser: true
+        )
+    }
+
+    private func classifyWindow<Node: AXInspectableNode>(
+        _ window: Node,
+        appBundleID: String?,
+        probePowerbox: Bool,
+        scanChildrenForSheets: Bool,
+        allowFinderBrowser: Bool
     ) -> DialogWindowMatch<Node>? {
         classifyCandidate(
             window,
@@ -682,7 +751,8 @@ public struct DialogDetector: Sendable {
             forcedSheet: false,
             inspectAttachedSheets: true,
             probePowerbox: probePowerbox,
-            scanChildrenForSheets: scanChildrenForSheets
+            scanChildrenForSheets: scanChildrenForSheets,
+            allowFinderBrowser: allowFinderBrowser
         )
     }
 
@@ -692,7 +762,8 @@ public struct DialogDetector: Sendable {
         forcedSheet: Bool,
         inspectAttachedSheets: Bool,
         probePowerbox: Bool,
-        scanChildrenForSheets: Bool
+        scanChildrenForSheets: Bool,
+        allowFinderBrowser: Bool
     ) -> DialogWindowMatch<Node>? {
         // Guard against screen-lock redacted AXApplication stubs or non-window elements.
         guard let role = candidate.role, role == "AXWindow" || role == "AXSheet" else {
@@ -739,7 +810,7 @@ public struct DialogDetector: Sendable {
             )
         }
 
-        // 2. Check attached sheets (e.g. document window presenting an Open/Save AXSheet).
+        // 2. Check attached sheets (e.g. document window or Finder window presenting an Open/Save AXSheet).
         if inspectAttachedSheets {
             let attachedSheets = collectAttachedSheets(
                 of: candidate,
@@ -752,17 +823,28 @@ public struct DialogDetector: Sendable {
                     forcedSheet: true,
                     inspectAttachedSheets: false,
                     probePowerbox: probePowerbox,
-                    scanChildrenForSheets: false
+                    scanChildrenForSheets: false,
+                    allowFinderBrowser: false
                 ) {
                     return sheetMatch
                 }
             }
         }
 
-        // 3. Exclude Finder's normal browser windows completely (only explicit open-panel/save-panel allowed above).
+        // 3. Finder (`com.apple.finder`): classify standard Finder browser windows (`TBrowserWindow`),
+        //    strictly excluding Desktop, Get Info, Settings, Progress, About, Connect to Server, etc.
         if let appBundleID,
            appBundleID.caseInsensitiveCompare(Self.finderBundleIdentifier) == .orderedSame {
-            return nil
+            guard allowFinderBrowser else {
+                return nil
+            }
+            return classifyFinderBrowserWindow(
+                candidate,
+                role: role,
+                subrole: candidateSubrole,
+                identifier: candidateID,
+                isSheet: isSheet
+            )
         }
 
         // 4. Reject non-dialog utility subroles AND ordinary `AXStandardWindow` windows BEFORE structural BFS.
@@ -826,6 +908,145 @@ public struct DialogDetector: Sendable {
         default:
             return nil
         }
+    }
+
+    /// Returns `true` when `identifier` explicitly identifies a Finder file browser window.
+    public static func isExplicitFinderBrowserIdentifier(_ identifier: String?) -> Bool {
+        guard let id = identifier, !id.isEmpty else { return false }
+        return id == "FinderWindow"
+            || id == "FinderWindow_Tabbed"
+            || id.hasPrefix("FinderWindow")
+            || id == "BrowserWindow"
+    }
+
+    /// Classifies a Finder (`com.apple.finder`) top-level window as a file browser window (`.finderWindow`),
+    /// strictly rejecting Desktop, Get Info, Settings, Progress, About, Connect to Server, View Options,
+    /// Clipboard, Bulk Rename, sheets, and modal windows.
+    private func classifyFinderBrowserWindow<Node: AXInspectableNode>(
+        _ candidate: Node,
+        role: String,
+        subrole: String?,
+        identifier: String?,
+        isSheet: Bool
+    ) -> DialogWindowMatch<Node>? {
+        guard !isSheet,
+              role == "AXWindow",
+              subrole == "AXStandardWindow",
+              !candidate.isModal else {
+            return nil
+        }
+
+        if let identifier, Self.excludedFinderWindowIdentifiers.contains(identifier) {
+            return nil
+        }
+
+        guard let frame = candidate.axFrame,
+              frame.size.width >= Self.minimumDialogSize.width,
+              frame.size.height >= Self.minimumDialogSize.height else {
+            return nil
+        }
+
+        // O(1) zero-extra-IPC fast path for explicit Finder browser window identifiers.
+        if Self.isExplicitFinderBrowserIdentifier(identifier) {
+            return DialogWindowMatch(
+                node: candidate,
+                dialogKind: .finderWindow,
+                axFrame: frame,
+                title: candidate.title,
+                isSheet: false,
+                isPowerboxPanel: false,
+                ownerPID: candidate.pid,
+                matchedByIdentifier: true,
+                visitedNodeCount: 1
+            )
+        }
+
+        // Shallow structural verification (depth <= 3, visited <= 24) when `TBrowserWindow`
+        // omits an explicit window identifier: matches `AXSplitGroup` / `AXBrowser` / `AXPathControl` /
+        // Finder browser views in ~4–6 nodes while rejecting Get Info, About, Connect to Server, etc.
+        let structure = probeFinderBrowserStructure(in: candidate)
+        guard structure.matched else {
+            return nil
+        }
+
+        return DialogWindowMatch(
+            node: candidate,
+            dialogKind: .finderWindow,
+            axFrame: frame,
+            title: candidate.title,
+            isSheet: false,
+            isPowerboxPanel: false,
+            ownerPID: candidate.pid,
+            matchedByIdentifier: false,
+            visitedNodeCount: structure.visitedCount
+        )
+    }
+
+    private func probeFinderBrowserStructure<Node: AXInspectableNode>(
+        in root: Node
+    ) -> (matched: Bool, visitedCount: Int) {
+        var queue: [(node: Node, depth: Int)] = [(root, 0)]
+        var head = 0
+        var visited = 0
+        let maxDepth = 3
+        let maxNodes = 24
+
+        while head < queue.count && visited < maxNodes {
+            let (node, depth) = queue[head]
+            head += 1
+            visited += 1
+
+            if depth > 0 {
+                let id = node.identifier
+                if let id, Self.ignoredWindowIdentifiers.contains(id) {
+                    continue
+                }
+                if let id, Self.finderBrowserViewIdentifiers.contains(id) {
+                    return (true, visited)
+                }
+
+                let role = node.role
+                if role == "AXSplitGroup" || role == "AXBrowser" || role == "AXPathControl" {
+                    return (true, visited)
+                }
+
+                // Prune toolbars, file lists, menus, and leaf controls so Get Info / About / Connect
+                // windows reject in minimal IPCs and file listings are never traversed.
+                switch role {
+                case "AXToolbar",
+                     "AXOutline",
+                     "AXTable",
+                     "AXMenu",
+                     "AXMenuBar",
+                     "AXSheet",
+                     "AXDrawer",
+                     "AXButton",
+                     "AXStaticText",
+                     "AXImage",
+                     "AXTextField",
+                     "AXCheckBox",
+                     "AXPopUpButton",
+                     "AXRadioButton",
+                     "AXSlider",
+                     "AXProgressIndicator":
+                    continue
+                case "AXScrollArea" where depth >= 2:
+                    continue
+                default:
+                    break
+                }
+            }
+
+            guard depth < maxDepth else { continue }
+            for child in node.children().prefix(16) {
+                if queue.count >= maxNodes * 2 {
+                    break
+                }
+                queue.append((child, depth + 1))
+            }
+        }
+
+        return (false, visited)
     }
 
     private func collectAttachedSheets<Node: AXInspectableNode>(

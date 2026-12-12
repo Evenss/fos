@@ -337,10 +337,12 @@ public final class StatusBarController: NSObject, StatusBarControlling {
         ))
 
         if let dialog = activeDialog {
-            let kindName = dialog.dialogKind == .save ? "存储" : "打开"
             let host = dialog.appName ?? dialog.appBundleID ?? "PID \(dialog.pid)"
+            let attachmentText = dialog.dialogKind == .finderWindow
+                ? "\n已附着到 \(host) 窗口"
+                : "\n已附着到 \(host) 的\(dialog.dialogKind == .save ? "存储" : "打开")对话框"
             title.append(NSAttributedString(
-                string: "\n已附着到 \(host) 的\(kindName)对话框",
+                string: attachmentText,
                 attributes: [
                     .font: NSFont.systemFont(ofSize: 11, weight: .regular),
                     .foregroundColor: NSColor.secondaryLabelColor

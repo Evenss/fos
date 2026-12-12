@@ -164,11 +164,18 @@ final class UIBuilderTests: XCTestCase {
         XCTAssertEqual(narrowFrame.width, 420)
         XCTAssertEqual(narrowFrame.origin.x, 440) // 650 - 210
 
-        // Match dialog clamps ultra-wide dialog (> 880) down to 880 and centers
+        // Match dialog aligns flush edge-to-edge with wide Finder windows (> 880pt)
         let wideDialog = CGRect(x: 200, y: 350, width: 1200, height: 400) // midX = 800
         let wideFrame = computePanelFrame(for: wideDialog, barHeight: 200, settings: settings, screens: [screen])
-        XCTAssertEqual(wideFrame.width, 880)
-        XCTAssertEqual(wideFrame.origin.x, 360) // 800 - 440
+        XCTAssertEqual(wideFrame.width, 1200)
+        XCTAssertEqual(wideFrame.origin.x, 200)
+        XCTAssertEqual(wideFrame.maxX, wideDialog.maxX)
+
+        // Match dialog still clamps windows wider than the screen cleanly inside visibleFrame
+        let oversizedDialog = CGRect(x: -100, y: 350, width: 1800, height: 400)
+        let oversizedFrame = computePanelFrame(for: oversizedDialog, barHeight: 200, settings: settings, screens: [screen])
+        XCTAssertEqual(oversizedFrame.width, 1600)
+        XCTAssertEqual(oversizedFrame.origin.x, 0)
 
         // Compact fixed width = 460
         settings.barWidthMode = .compact
@@ -1591,5 +1598,44 @@ final class UIBuilderTests: XCTestCase {
             XCTAssertLessThanOrEqual(bitmap.pixelsWide, 256)
             XCTAssertLessThanOrEqual(bitmap.pixelsHigh, 256)
         }
+    }
+
+    func testFinderWindowFooterAndStatusBarFormatting() {
+        let footer = FloatingBarFooterView(frame: NSRect(x: 0, y: 0, width: 640, height: FOSTheme.footerBarHeight))
+        let finderWithTitle = OpenSaveDialogInfo(
+            pid: 1473,
+            appBundleID: "com.apple.finder",
+            appName: "访达",
+            dialogKind: .finderWindow,
+            frame: CGRect(x: 100, y: 200, width: 900, height: 580),
+            windowNumber: 700,
+            title: "下载"
+        )
+        footer.updateDialogContext(finderWithTitle)
+        XCTAssertEqual(footer.dialogContextText, "访达 · 下载")
+
+        let finderWithoutTitle = OpenSaveDialogInfo(
+            pid: 1473,
+            appBundleID: "com.apple.finder",
+            appName: "访达",
+            dialogKind: .finderWindow,
+            frame: CGRect(x: 100, y: 200, width: 900, height: 580),
+            windowNumber: 701,
+            title: nil
+        )
+        footer.updateDialogContext(finderWithoutTitle)
+        XCTAssertEqual(footer.dialogContextText, "访达")
+
+        let statusBar = StatusBarController(settings: settings)
+        statusBar.setup()
+        defer { statusBar.teardown() }
+        statusBar.update(
+            isEnabled: true,
+            isAccessibilityTrusted: true,
+            activeDialog: finderWithTitle,
+            providerStatuses: []
+        )
+        let headerText = statusBar.menu.items.first?.attributedTitle?.string ?? ""
+        XCTAssertTrue(headerText.contains("已附着到 访达 窗口"))
     }
 }

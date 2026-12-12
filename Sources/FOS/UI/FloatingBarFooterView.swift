@@ -194,16 +194,25 @@ public final class FloatingBarFooterView: NSView {
             return
         }
 
-        let kindText: String
-        switch dialog.dialogKind {
-        case .open: kindText = "打开"
-        case .save: kindText = "保存"
-        case .unknown: kindText = "对话框"
-        }
-        if let appName = dialog.appName, !appName.isEmpty {
-            dialogContextText = "\(kindText) · \(appName)"
+        if dialog.dialogKind == .finderWindow {
+            let appLabel = (dialog.appName?.isEmpty == false) ? dialog.appName! : "访达"
+            if let title = dialog.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                dialogContextText = "\(appLabel) · \(title)"
+            } else {
+                dialogContextText = appLabel
+            }
         } else {
-            dialogContextText = kindText
+            let kindText: String
+            switch dialog.dialogKind {
+            case .open: kindText = "打开"
+            case .save: kindText = "保存"
+            case .unknown, .finderWindow: kindText = "对话框"
+            }
+            if let appName = dialog.appName, !appName.isEmpty {
+                dialogContextText = "\(kindText) · \(appName)"
+            } else {
+                dialogContextText = kindText
+            }
         }
 
         let iconSide = FOSTheme.Metrics.footerContextIconSize

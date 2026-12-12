@@ -308,6 +308,25 @@ public struct LiveGoToUIInspector: GoToUIInspecting, Sendable {
         }
 
         let appNode = LiveAXNode(AccessibilityHelper.applicationElement(pid: hostPID))
+
+        // For multi-window Finder sessions, match the exact tracked Finder window by its AX frame first
+        // so raising promotes the specific window under the floating bar rather than an unrelated window.
+        if dialog.dialogKind == .finderWindow {
+            let expectedAXFrame = dialog.axFrame()
+            let tolerance: CGFloat = 8.0
+            for window in appNode.windows().prefix(detector.maxCandidateWindows) {
+                guard let frame = window.axFrame,
+                      abs(frame.origin.x - expectedAXFrame.origin.x) <= tolerance,
+                      abs(frame.origin.y - expectedAXFrame.origin.y) <= tolerance,
+                      abs(frame.size.width - expectedAXFrame.size.width) <= tolerance,
+                      abs(frame.size.height - expectedAXFrame.size.height) <= tolerance else {
+                    continue
+                }
+                _ = AccessibilityHelper.setBoolAttribute(window.element, AXAttributeName.main, value: true)
+                return AccessibilityHelper.raiseWindow(window.element)
+            }
+        }
+
         guard let detected = detector.detectDialog(
             inApp: appNode,
             appPID: hostPID,
@@ -512,6 +531,8 @@ public final class DialogNavigator: DialogNavigating, Sendable {
         }
     }
 
+    public typealias FinderWindowNavigator = @Sendable (_ dialog: OpenSaveDialogInfo, _ directoryURL: URL) async throws -> Void
+
     public let configuration: Configuration
 
     private let trustChecker: @Sendable () -> Bool
@@ -520,6 +541,7 @@ public final class DialogNavigator: DialogNavigating, Sendable {
     private let goToInspector: any GoToUIInspecting
     private let hostActivator: any HostAppActivating
     private let sleeper: any NavigationSleeper
+    private let finderWindowNavigator: FinderWindowNavigator?
 
     public init(
         configuration: Configuration = Configuration(),
@@ -528,7 +550,8 @@ public final class DialogNavigator: DialogNavigating, Sendable {
         pasteboard: any PasteboardControlling = AppKitPasteboardController(),
         goToInspector: any GoToUIInspecting = LiveGoToUIInspector(),
         hostActivator: any HostAppActivating = LiveHostAppActivator(),
-        sleeper: any NavigationSleeper = TaskNavigationSleeper()
+        sleeper: any NavigationSleeper = TaskNavigationSleeper(),
+        finderWindowNavigator: FinderWindowNavigator? = DialogNavigator.defaultFinderWindowNavigator
     ) {
         self.configuration = configuration
         self.trustChecker = trustChecker
@@ -537,6 +560,15 @@ public final class DialogNavigator: DialogNavigating, Sendable {
         self.goToInspector = goToInspector
         self.hostActivator = hostActivator
         self.sleeper = sleeper
+        self.finderWindowNavigator = finderWindowNavigator
+    }
+
+    public static let defaultFinderWindowNavigator: FinderWindowNavigator = { dialog, directoryURL in
+        try await DirectAppleEventClient.shared.setFinderWindowTarget(
+            to: directoryURL,
+            windowNumber: dialog.windowNumber,
+            timeout: AppleScriptExecutor.defaultTimeout
+        )
     }
 
     // MARK: - Path Validation & Normalization
@@ -609,12 +641,32 @@ public final class DialogNavigator: DialogNavigating, Sendable {
 
         try Task.checkCancellation()
 
-        // 2. Re-activate host app & raise target dialog, yielding ~40ms.
+        // 2. Re-activate host app & raise target window.
         let activated = await hostActivator.activateHostApplication(pid: hostPID)
         guard activated else {
             throw DialogNavigationError.dialogNoLongerActive
         }
         _ = await raiseDialogSafely(hostPID: hostPID, dialog: dialog)
+
+        // 2b. Direct CoreServices AppleEvent fast path (~2-6ms) for Finder browser windows:
+        //     updates `target` directly with zero GoToWindow flash, zero HID keystrokes, and zero clipboard touch.
+        //     Falls back transparently to Cmd+Shift+G if Automation permission is unavailable or Finder rejects it.
+        if dialog.dialogKind == .finderWindow, let finderWindowNavigator {
+            do {
+                try await finderWindowNavigator(dialog, target.directoryURL)
+                FOSLogger.navigation.info("Finder window navigation completed (direct AppleEvent) -> \(target.formattedPath)")
+                return
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch AppleScriptError.cancelled {
+                throw CancellationError()
+            } catch {
+                FOSLogger.navigation.info(
+                    "Direct Finder AppleEvent navigation unavailable (\(error.localizedDescription)); falling back to Go to Folder"
+                )
+            }
+        }
+
         try await sleeper.sleep(for: configuration.hostActivationDelay)
         try Task.checkCancellation()
 

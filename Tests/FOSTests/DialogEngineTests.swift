@@ -226,10 +226,10 @@ final class DialogEngineTests: XCTestCase {
         XCTAssertEqual(detector.classifyWindow(navOpen, appBundleID: "org.custom.app")?.dialogKind, .open)
     }
 
-    func testFinderBrowserWindowsAreExcludedWhileExplicitFinderOpenPanelMatches() {
+    func testFinderBrowserWindowsAreDetectedWhileExplicitFinderOpenPanelMatches() {
         let detector = DialogDetector()
 
-        // Standard Finder browser window has AXSplitGroup, AXOutline, sidebar, ListView, Browser Content View
+        // 1. Standard Finder browser window with explicit `FinderWindow` identifier (O(1) fast path, 0 child walks).
         let finderBrowserWindow = AXNodeSnapshot(
             role: "AXWindow",
             subrole: "AXStandardWindow",
@@ -245,17 +245,53 @@ final class DialogEngineTests: XCTestCase {
                     AXNodeSnapshot(role: "AXScrollArea", identifier: "Browser Content View", children: [
                         AXNodeSnapshot(role: "AXOutline", identifier: "ListView")
                     ])
-                ]),
-                AXNodeSnapshot(role: "AXButton", identifier: "OKButton"),
-                AXNodeSnapshot(role: "AXButton", identifier: "CancelButton")
+                ])
             ]
         )
 
-        // MUST reject normal Finder window!
-        XCTAssertNil(detector.classifyWindow(finderBrowserWindow, appBundleID: "com.apple.finder"))
-        XCTAssertNil(detector.classifyWindow(finderBrowserWindow, appBundleID: "COM.APPLE.FINDER"))
+        let enabledMatch = detector.classifyWindow(finderBrowserWindow, appBundleID: "com.apple.finder")
+        XCTAssertEqual(enabledMatch?.dialogKind, .finderWindow)
+        XCTAssertEqual(enabledMatch?.matchedByIdentifier, true)
+        XCTAssertEqual(enabledMatch?.visitedNodeCount, 1)
+        XCTAssertEqual(enabledMatch?.title, "fos")
 
-        // Explicit open-panel in Finder (e.g. "Choose Application...") still matches
+        let upperCaseMatch = detector.classifyWindow(finderBrowserWindow, appBundleID: "COM.APPLE.FINDER")
+        XCTAssertEqual(upperCaseMatch?.dialogKind, .finderWindow)
+
+        // 2. Tabbed Finder window (`FinderWindow_Tabbed`) also hits O(1) fast path.
+        let tabbedFinder = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: "FinderWindow_Tabbed",
+            title: "下载",
+            axFrame: CGRect(x: 80, y: 100, width: 960, height: 620),
+            pid: 1473
+        )
+        XCTAssertEqual(detector.classifyWindow(tabbedFinder, appBundleID: "com.apple.finder")?.dialogKind, .finderWindow)
+
+        // 3. Modern macOS TBrowserWindow with `AXIdentifier == nil` matches via shallow AXSplitGroup verification.
+        let nilIDFinderBrowser = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: nil,
+            title: "文稿",
+            axFrame: CGRect(x: 100, y: 100, width: 920, height: 540),
+            pid: 1473,
+            children: [
+                AXNodeSnapshot(role: "AXButton", title: "close"),
+                AXNodeSnapshot(role: "AXToolbar"),
+                AXNodeSnapshot(role: "AXSplitGroup", children: [
+                    AXNodeSnapshot(role: "AXOutline", identifier: "Sidebar"),
+                    AXNodeSnapshot(role: "AXScrollArea", identifier: "Browser Content View")
+                ])
+            ]
+        )
+        let structuralFinderMatch = detector.classifyWindow(nilIDFinderBrowser, appBundleID: "com.apple.finder")
+        XCTAssertEqual(structuralFinderMatch?.dialogKind, .finderWindow)
+        XCTAssertEqual(structuralFinderMatch?.matchedByIdentifier, false)
+        XCTAssertLessThanOrEqual(structuralFinderMatch?.visitedNodeCount ?? 99, 6)
+
+        // 4. Explicit open-panel in Finder (e.g. "Choose Application...") still matches as `.open`.
         let finderExplicitOpen = AXNodeSnapshot(
             role: "AXWindow",
             subrole: "AXDialog",
@@ -264,6 +300,146 @@ final class DialogEngineTests: XCTestCase {
             pid: 1473
         )
         XCTAssertEqual(detector.classifyWindow(finderExplicitOpen, appBundleID: "com.apple.finder")?.dialogKind, .open)
+    }
+
+    func testFinderNonBrowserWindowsDesktopAndFocusFallbackBoundaries() {
+        let detector = DialogDetector()
+
+        let browserWin = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: "FinderWindow",
+            title: "Downloads",
+            axFrame: CGRect(x: 140, y: 120, width: 900, height: 560),
+            pid: 1473
+        )
+
+        // 1. Clicking macOS Desktop: Finder is frontmost with `focusedWindow == nil`, while a background
+        //    Finder window remains in `mainWindow` / `windows`. With `allowBackgroundWindowFallback == false`,
+        //    FOS MUST NOT pop up beneath the unfocused background Finder window!
+        let desktopFocusedApp = AXNodeSnapshot(
+            role: "AXApplication",
+            pid: 1473,
+            focusedWindow: nil,
+            mainWindow: browserWin,
+            windows: [browserWin]
+        )
+        XCTAssertNil(
+            detector.detectDialog(
+                inApp: desktopFocusedApp,
+                appPID: 1473,
+                appBundleID: "com.apple.finder",
+                appName: "访达",
+                primaryScreenHeight: 1000,
+                allowBackgroundWindowFallback: false
+            ),
+            "Clicking macOS Desktop must NEVER attach FOS to a background Finder window"
+        )
+
+        // 2. Clicking FOS floating bar while tracking a Finder window sets `allowBackgroundWindowFallback == true`:
+        //    FOS MUST keep tracking the Finder browser window seamlessly without flickering/hiding!
+        let floatingBarFallbackDetected = detector.detectDialog(
+            inApp: desktopFocusedApp,
+            appPID: 1473,
+            appBundleID: "com.apple.finder",
+            appName: "访达",
+            primaryScreenHeight: 1000,
+            allowBackgroundWindowFallback: true
+        )
+        XCTAssertEqual(floatingBarFallbackDetected?.info.dialogKind, .finderWindow)
+        XCTAssertEqual(floatingBarFallbackDetected?.info.title, "Downloads")
+
+        // 3. GoToWindow (`Cmd+Shift+G`) focused above a Finder browser window passes through to the Finder window.
+        let goToWindow = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXDialog",
+            identifier: "GoToWindow",
+            axFrame: CGRect(x: 320, y: 260, width: 460, height: 180),
+            pid: 1473
+        )
+        let goToOverFinderApp = AXNodeSnapshot(
+            role: "AXApplication",
+            pid: 1473,
+            focusedWindow: goToWindow,
+            mainWindow: browserWin,
+            windows: [goToWindow, browserWin]
+        )
+        XCTAssertEqual(
+            detector.detectDialog(
+                inApp: goToOverFinderApp,
+                appPID: 1473,
+                appBundleID: "com.apple.finder",
+                appName: "访达",
+                primaryScreenHeight: 1000
+            )?.info.dialogKind,
+            .finderWindow
+        )
+
+        // 4. Desktop AXScrollArea, Get Info, Finder Settings, Progress, About, Connect to Server, View Options,
+        //    and minimized Finder windows MUST ALL be rejected!
+        let nonBrowserCandidates: [AXNodeSnapshot] = [
+            // Desktop AXScrollArea
+            AXNodeSnapshot(role: "AXScrollArea", axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982), pid: 1473),
+            // Finder Settings (`FinderSettings`)
+            AXNodeSnapshot(role: "AXWindow", subrole: "AXStandardWindow", identifier: "FinderSettings", title: "访达设置", axFrame: CGRect(x: 200, y: 200, width: 420, height: 340), pid: 1473),
+            // Copy/Move Progress (`Progress`)
+            AXNodeSnapshot(role: "AXWindow", subrole: "AXStandardWindow", identifier: "Progress", title: "拷贝", axFrame: CGRect(x: 200, y: 200, width: 460, height: 160), pid: 1473),
+            // Get Info (AXStandardWindow with scroll area + disclosure sections, no AXSplitGroup/browser views)
+            AXNodeSnapshot(
+                role: "AXWindow",
+                subrole: "AXStandardWindow",
+                identifier: nil,
+                title: "fos 简介",
+                axFrame: CGRect(x: 200, y: 200, width: 280, height: 540),
+                pid: 1473,
+                children: [
+                    AXNodeSnapshot(role: "AXScrollArea", children: [
+                        AXNodeSnapshot(role: "AXGroup", children: [
+                            AXNodeSnapshot(role: "AXStaticText", title: "通用"),
+                            AXNodeSnapshot(role: "AXStaticText", title: "共享与权限")
+                        ])
+                    ])
+                ]
+            ),
+            // About Finder
+            AXNodeSnapshot(role: "AXWindow", subrole: "AXStandardWindow", identifier: nil, title: "关于访达", axFrame: CGRect(x: 300, y: 300, width: 320, height: 240), pid: 1473, children: [
+                AXNodeSnapshot(role: "AXImage"),
+                AXNodeSnapshot(role: "AXStaticText", title: "macOS Finder")
+            ]),
+            // View Options (`AXFloatingWindow`)
+            AXNodeSnapshot(role: "AXWindow", subrole: "AXFloatingWindow", identifier: "FinderWindow", title: "显示选项", axFrame: CGRect(x: 200, y: 200, width: 300, height: 420), pid: 1473),
+            // Minimized Finder browser window
+            AXNodeSnapshot(role: "AXWindow", subrole: "AXStandardWindow", identifier: "FinderWindow", isMinimized: true, axFrame: CGRect(x: 100, y: 100, width: 900, height: 600), pid: 1473)
+        ]
+
+        for candidate in nonBrowserCandidates {
+            XCTAssertNil(
+                detector.classifyWindow(candidate, appBundleID: "com.apple.finder"),
+                "Non-browser Finder window '\(candidate.title ?? candidate.identifier ?? candidate.role ?? "unknown")' must be excluded"
+            )
+        }
+
+        // 5. Save sheet attached to a Finder browser window (e.g. Cmd+S Smart Folder) takes priority as `.save`!
+        let saveSheet = AXNodeSnapshot(
+            role: "AXSheet",
+            subrole: "AXSheet",
+            identifier: "save-panel",
+            title: "存储",
+            axFrame: CGRect(x: 220, y: 180, width: 680, height: 420),
+            pid: 1473
+        )
+        let finderWithSaveSheet = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: "FinderWindow",
+            title: "搜索",
+            axFrame: CGRect(x: 120, y: 120, width: 900, height: 600),
+            pid: 1473,
+            sheets: [saveSheet]
+        )
+        let sheetMatch = detector.classifyWindow(finderWithSaveSheet, appBundleID: "com.apple.finder")
+        XCTAssertEqual(sheetMatch?.dialogKind, .save)
+        XCTAssertEqual(sheetMatch?.isSheet, true)
     }
 
     func testNonDialogWindowsRedactedStubsAndFOSChromeAreRejected() {
@@ -2547,6 +2723,175 @@ final class DialogEngineTests: XCTestCase {
             isSheet: false,
             isPowerboxPanel: isPowerbox
         )
+    }
+
+    func testDialogNavigatorUsesDirectAppleEventFastPathForFinderWindowAndFallsBackToGoTo() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("fos-finder-nav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let finderDialog = OpenSaveDialogInfo(
+            pid: 1473,
+            hostAppPID: nil,
+            appBundleID: "com.apple.finder",
+            appName: "访达",
+            dialogKind: .finderWindow,
+            frame: CGRect(x: 100, y: 200, width: 900, height: 600),
+            windowNumber: 8812,
+            title: "桌面",
+            isSheet: false,
+            isPowerboxPanel: false
+        )
+
+        // 1. Fast path: Direct CoreServices AppleEvent navigates Finder window with 0 keystrokes, 0 clipboard writes, 0 sleeps.
+        final class DirectNavRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            var calls: [(windowNumber: CGWindowID?, path: String)] = []
+            var errorToThrow: Error?
+            func record(dialog: OpenSaveDialogInfo, url: URL) throws {
+                let err = lock.withLock { () -> Error? in
+                    calls.append((dialog.windowNumber, url.path(percentEncoded: false)))
+                    return errorToThrow
+                }
+                if let err { throw err }
+            }
+            func snapshot() -> [(windowNumber: CGWindowID?, path: String)] {
+                lock.withLock { calls }
+            }
+        }
+
+        let recorder = DirectNavRecorder()
+        let keyPoster = RecordingKeyPoster()
+        let pasteboard = MockPasteboardController(initialString: "KeepMyClipboard")
+        let goToInspector = MockGoToUIInspector(states: [.closed])
+        let activator = MockHostAppActivator(succeeds: true)
+        let sleeper = RecordingSleeper()
+
+        let fastNavigator = DialogNavigator(
+            trustChecker: { true },
+            keyPoster: keyPoster,
+            pasteboard: pasteboard,
+            goToInspector: goToInspector,
+            hostActivator: activator,
+            sleeper: sleeper,
+            finderWindowNavigator: { dialog, url in
+                try recorder.record(dialog: dialog, url: url)
+            }
+        )
+
+        try await fastNavigator.navigate(dialog: finderDialog, to: tempDir)
+
+        let directCalls = recorder.snapshot()
+        XCTAssertEqual(directCalls.count, 1)
+        XCTAssertEqual(directCalls[0].windowNumber, 8812)
+        XCTAssertEqual(
+            FolderEntry.normalizePath(directCalls[0].path),
+            FolderEntry.normalizePath(tempDir.standardizedFileURL.path(percentEncoded: false))
+        )
+        XCTAssertTrue(keyPoster.postedChords.isEmpty, "Direct Finder AE fast path must post 0 synthetic HID keystrokes")
+        XCTAssertTrue(sleeper.recordedDurations.isEmpty, "Direct Finder AE fast path must incur 0 artificial sleep delays")
+        XCTAssertNil(pasteboard.stateSummary().lastWrittenString, "Direct Finder AE fast path must never touch clipboard")
+        XCTAssertEqual(goToInspector.raiseCalls, 1)
+
+        // 2. Fallback path: when Finder Automation TCC is denied (-1743), seamlessly falls back to Cmd+Shift+G!
+        recorder.errorToThrow = AppleScriptError.permissionDenied(bundleIdentifier: "com.apple.finder")
+        let fallbackKeyPoster = RecordingKeyPoster()
+        let fallbackPasteboard = MockPasteboardController(initialString: "UserClipboardSafe")
+        let fallbackGoTo = MockGoToUIInspector(
+            states: [.closed, .open(hasPathField: true), .closed],
+            fallbackState: .closed,
+            allowsDirectSetValue: true
+        )
+        let fallbackActivator = MockHostAppActivator(succeeds: true)
+        let fallbackSleeper = RecordingSleeper()
+
+        let fallbackNavigator = DialogNavigator(
+            trustChecker: { true },
+            keyPoster: fallbackKeyPoster,
+            pasteboard: fallbackPasteboard,
+            goToInspector: fallbackGoTo,
+            hostActivator: fallbackActivator,
+            sleeper: fallbackSleeper,
+            finderWindowNavigator: { dialog, url in
+                try recorder.record(dialog: dialog, url: url)
+            }
+        )
+
+        try await fallbackNavigator.navigate(dialog: finderDialog, to: tempDir)
+
+        XCTAssertEqual(fallbackKeyPoster.postedChords, [.goToFolder, .confirmReturn])
+        XCTAssertNil(fallbackPasteboard.stateSummary().lastWrittenString, "AXValue fallback should still avoid clipboard when writable")
+        XCTAssertEqual(fallbackPasteboard.stateSummary().currentString, "UserClipboardSafe")
+    }
+
+    @MainActor
+    func testFinderWindowEmergingCandidateTriggersTransientRetryAndStaysSubMillisecond() {
+        let detector = DialogDetector()
+
+        // Newly created Finder window whose frame is momentarily 0x0 on `AXWindowCreated`
+        let emergingFinder = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: nil,
+            title: "访达",
+            axFrame: CGRect(x: 0, y: 0, width: 0, height: 0),
+            pid: 1473
+        )
+        let appNode = AXNodeSnapshot(role: "AXApplication", pid: 1473, focusedWindow: nil, windows: [emergingFinder])
+
+        let eval = LiveDialogMonitoringEnvironment.evaluateCreationAndFocusedProbe(
+            detector: detector,
+            appPID: 1473,
+            appBundleID: "com.apple.finder",
+            appName: "访达",
+            hasTriggerNotification: true,
+            isCreationTrigger: true,
+            isSheetTrigger: false,
+            fetchDirectCandidate: { (emergingFinder, .success) },
+            fetchFocusedWindow: { (nil, .success) },
+            appNode: appNode,
+            allowBackgroundWindowFallback: false
+        )
+
+        if case .transientCandidate = eval.outcome {
+            // Expected: triggers fast 8->16->32->64->128ms retry burst
+        } else {
+            XCTFail("Expected .transientCandidate for emerging Finder AXStandardWindow, got \(eval.outcome)")
+        }
+        XCTAssertFalse(eval.shouldCacheNegative)
+
+        // Sub-millisecond throughput verification on both ID fast-path and shallow structural path
+        let fastWin = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: "FinderWindow",
+            title: "fos",
+            axFrame: CGRect(x: 100, y: 100, width: 920, height: 560),
+            pid: 1473
+        )
+        let structuralWin = AXNodeSnapshot(
+            role: "AXWindow",
+            subrole: "AXStandardWindow",
+            identifier: nil,
+            title: "fos",
+            axFrame: CGRect(x: 100, y: 100, width: 920, height: 560),
+            pid: 1473,
+            children: [
+                AXNodeSnapshot(role: "AXButton"),
+                AXNodeSnapshot(role: "AXToolbar"),
+                AXNodeSnapshot(role: "AXSplitGroup")
+            ]
+        )
+
+        let t0 = CFAbsoluteTimeGetCurrent()
+        for _ in 0..<1000 {
+            _ = detector.classifyWindow(fastWin, appBundleID: "com.apple.finder")
+            _ = detector.classifyWindow(structuralWin, appBundleID: "com.apple.finder")
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        // 2000 classifications should easily complete in well under 100ms (< 0.05ms each in-memory)
+        XCTAssertLessThan(elapsedMs, 250.0, "Finder window classification took \(elapsedMs)ms for 2000 runs")
     }
 }
 

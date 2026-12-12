@@ -3133,4 +3133,127 @@ final class ProvidersTests: XCTestCase {
         XCTAssertEqual(directAE.counts().qspace, 1)
         XCTAssertFalse(aggregator.dirtyProviderKinds.contains(.finder))
     }
+
+    func testDirectAppleEventClientSetFinderWindowTargetUniqueIDAndFrontFallback() async throws {
+        final class SetEventRecorder: @unchecked Sendable {
+            struct CapturedSet: Sendable {
+                let eventClass: AEEventClass
+                let eventID: AEEventID
+                let bundleID: String
+                let keyForm: OSType
+                let keyInt32: Int32
+                let propertyCode: OSType
+                let fileURLPath: String?
+            }
+
+            private let lock = NSLock()
+            private var captured: [CapturedSet] = []
+            private var outcomes: [DirectAppleEventClient.SendOutcome] = []
+
+            func setOutcomes(_ newOutcomes: [DirectAppleEventClient.SendOutcome]) {
+                lock.withLock { outcomes = newOutcomes }
+            }
+
+            func reset() {
+                lock.withLock { captured.removeAll() }
+            }
+
+            func snapshot() -> [CapturedSet] {
+                lock.withLock { captured }
+            }
+
+            func send(event: NSAppleEventDescriptor, bundleID: String) -> DirectAppleEventClient.SendOutcome {
+                let directObj = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+                let propCode = directObj?.paramDescriptor(forKeyword: AEKeyword(keyAEKeyData))?.typeCodeValue ?? 0
+                let container = directObj?.paramDescriptor(forKeyword: AEKeyword(keyAEContainer))
+                let keyForm = container?.paramDescriptor(forKeyword: AEKeyword(keyAEKeyForm))?.enumCodeValue ?? 0
+                let keyInt32 = container?.paramDescriptor(forKeyword: AEKeyword(keyAEKeyData))?.int32Value ?? 0
+                let dataParam = event.paramDescriptor(forKeyword: AEKeyword(keyAEData))
+                let filePath = dataParam?.fileURLValue?.path(percentEncoded: false)
+
+                let entry = CapturedSet(
+                    eventClass: event.eventClass,
+                    eventID: event.eventID,
+                    bundleID: bundleID,
+                    keyForm: keyForm,
+                    keyInt32: keyInt32,
+                    propertyCode: propCode,
+                    fileURLPath: filePath
+                )
+
+                return lock.withLock {
+                    captured.append(entry)
+                    if outcomes.isEmpty {
+                        return .descriptor(nil)
+                    }
+                    return outcomes.removeFirst()
+                }
+            }
+        }
+
+        final class InvalidatedRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ bundleID: String) { lock.withLock { items.append(bundleID) } }
+            func snapshot() -> [String] { lock.withLock { items } }
+        }
+
+        let recorder = SetEventRecorder()
+        let invalidatedRecorder = InvalidatedRecorder()
+        let runningQuery = MockApplicationQuery(
+            installed: [FinderProvider.bundleIdentifier],
+            running: [
+                FinderProvider.bundleIdentifier: [RunningAppInstance(bundleIdentifier: FinderProvider.bundleIdentifier, processIdentifier: 1473)]
+            ]
+        )
+
+        let client = DirectAppleEventClient(
+            appQuery: runningQuery,
+            authorizer: { _, _ in },
+            cacheInvalidator: { bundleID in
+                invalidatedRecorder.append(bundleID)
+            },
+            eventSender: { event, bundleID, _ in
+                recorder.send(event: event, bundleID: bundleID)
+            }
+        )
+
+        // 1. Exact CGWindowID -> single `core/setd` targeting `fvtg` of `brow` by `formUniqueID` with CJK path.
+        let cjkURL = URL(fileURLWithPath: "/Users/test/中文 目录/项目", isDirectory: true)
+        recorder.setOutcomes([.descriptor(nil)])
+        try await client.setFinderWindowTarget(to: cjkURL, windowNumber: 4096, timeout: 1.5)
+
+        let firstSnap = recorder.snapshot()
+        XCTAssertEqual(firstSnap.count, 1)
+        XCTAssertEqual(firstSnap[0].eventClass, AEEventClass(kAECoreSuite))
+        XCTAssertEqual(firstSnap[0].eventID, AEEventID(kAESetData))
+        XCTAssertEqual(firstSnap[0].bundleID, FinderProvider.bundleIdentifier)
+        XCTAssertEqual(firstSnap[0].propertyCode, DirectAppleEventClient.fourCharCode("fvtg"))
+        XCTAssertEqual(firstSnap[0].keyForm, OSType(formUniqueID))
+        XCTAssertEqual(firstSnap[0].keyInt32, 4096)
+        XCTAssertEqual(FolderEntry.normalizePath(firstSnap[0].fileURLPath ?? ""), "/Users/test/中文 目录/项目")
+
+        // 2. When `formUniqueID` returns `-1728` (errAENoSuchObject), transparently falls back to `Finder window 1`.
+        recorder.reset()
+        recorder.setOutcomes([.aeError(Int(errAENoSuchObject), "no such object"), .descriptor(nil)])
+        try await client.setFinderWindowTarget(to: URL(fileURLWithPath: "/tmp", isDirectory: true), windowNumber: 9999, timeout: 1.5)
+
+        let fallbackSnap = recorder.snapshot()
+        XCTAssertEqual(fallbackSnap.count, 2)
+        XCTAssertEqual(fallbackSnap[0].keyForm, OSType(formUniqueID))
+        XCTAssertEqual(fallbackSnap[0].keyInt32, 9999)
+        XCTAssertEqual(fallbackSnap[1].keyForm, OSType(formAbsolutePosition))
+        XCTAssertEqual(fallbackSnap[1].keyInt32, 1)
+
+        // 3. Automation TCC denial (-1743) throws `.permissionDenied` and invalidates TCC cache.
+        recorder.reset()
+        recorder.setOutcomes([.aeError(Int(errAEEventNotPermitted), "not permitted")])
+        do {
+            try await client.setFinderWindowTarget(to: URL(fileURLWithPath: "/tmp", isDirectory: true), windowNumber: nil, timeout: 1.5)
+            XCTFail("Expected AppleScriptError.permissionDenied")
+        } catch let error as AppleScriptError {
+            XCTAssertEqual(error, .permissionDenied(bundleIdentifier: FinderProvider.bundleIdentifier))
+        }
+        XCTAssertEqual(invalidatedRecorder.snapshot(), [FinderProvider.bundleIdentifier])
+    }
 }

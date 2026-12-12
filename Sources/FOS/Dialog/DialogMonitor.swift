@@ -778,9 +778,12 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                 prefetchedFocusedElement = focusedElement
                 hasPrefetchedFocusedElement = true
 
-                let isKnownFileManager = app.bundleIdentifier.map {
-                    Self.idleFileManagerBundleIDs.contains($0.lowercased())
+                let loweredBundleID = app.bundleIdentifier?.lowercased()
+                let isIdleFileManagerBundle = loweredBundleID.map {
+                    Self.idleFileManagerBundleIDs.contains($0)
                 } ?? false
+                let shouldSkipNonDialogFileManager = isIdleFileManagerBundle
+                    && loweredBundleID != DialogDetector.finderBundleIdentifier
 
                 if let focusedElement {
                     let fastCheck = AccessibilityHelper.copyIdentifierAndSheets(
@@ -798,7 +801,7 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                            CFEqual(cache.focusedWindow, focusedElement) {
                             return .none
                         }
-                        if isKnownFileManager {
+                        if shouldSkipNonDialogFileManager {
                             let isExplicitPanel = (fastCheck.identifier == DialogDetector.openPanelIdentifier)
                                 || (fastCheck.identifier == DialogDetector.savePanelIdentifier)
                             if !isExplicitPanel {
@@ -806,7 +809,9 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                             }
                         }
                     }
-                } else if isKnownFileManager {
+                } else if isIdleFileManagerBundle {
+                    // When sitting on the macOS Desktop (Finder frontmost, focusedWindow == nil) or an
+                    // idle file manager with no focused window, return immediately at 0% idle CPU.
                     return .none
                 }
             }
@@ -943,7 +948,7 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                 ) {
                     return (.matched(info: detected.info, axElement: nil), detected.node, false, false)
                 }
-                if detector.isTransientDialogCandidate(candNode) {
+                if detector.isTransientDialogCandidate(candNode, appBundleID: appBundleID) {
                     sawTransientCandidate = true
                 }
             }
@@ -980,7 +985,7 @@ public final class LiveDialogMonitoringEnvironment: DialogMonitoringEnvironment 
                 return (.transientCandidate, nil, false, false)
             }
             if let focusedNode = focused.node {
-                if detector.isTransientDialogCandidate(focusedNode) {
+                if detector.isTransientDialogCandidate(focusedNode, appBundleID: appBundleID) {
                     return (.transientCandidate, nil, false, false)
                 }
                 // Strictly non-poisoning cache rule: NEVER store explicit panel IDs, sheets,

@@ -37,13 +37,12 @@ public func computePanelFrame(
     screens: [CGRect]
 ) -> CGRect {
     let minMatchWidth: CGFloat = 420
-    let maxMatchWidth: CGFloat = 880
     let gap = max(0, settings.barVerticalOffset)
 
     let desiredWidth: CGFloat
     switch settings.barWidthMode {
     case .matchDialog:
-        desiredWidth = min(max(dialogFrame.width, minMatchWidth), maxMatchWidth)
+        desiredWidth = max(dialogFrame.width, minMatchWidth)
     case .compact:
         desiredWidth = settings.barWidthMode.resolvedWidth(forDialogWidth: dialogFrame.width)
     case .wide:

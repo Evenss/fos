@@ -1,16 +1,18 @@
 import CoreGraphics
 import Foundation
 
-/// Distinguishes Open dialogs from Save dialogs when detected via Accessibility/Window metadata.
+/// Distinguishes Open dialogs, Save dialogs, and Finder browser windows when detected via Accessibility/Window metadata.
 public enum DialogKind: String, Codable, Equatable, Hashable, Sendable {
     case open
     case save
+    case finderWindow
     case unknown
 
     public var displayName: String {
         switch self {
         case .open: return "Open"
         case .save: return "Save"
+        case .finderWindow: return "Finder"
         case .unknown: return "File Dialog"
         }
     }
